@@ -1,0 +1,6 @@
+.env
+storage/logs/*
+storage/ratelimit/*
+!storage/**/.gitkeep
+legacy-node/node_modules/
+legacy-node/dist/

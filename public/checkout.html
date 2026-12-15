@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pay with Razorpay</title>
+  <link rel="stylesheet" href="/checkout.css">
+  <script src="https://checkout.razorpay.com/v1/checkout.js" defer></script>
+  <script src="/checkout.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>Make a payment</h1>
+    <form id="pay-form" novalidate>
+      <label for="amount">Amount (₹)</label>
+      <input id="amount" name="amount" type="number" min="1" step="0.01" value="500" required>
+      <button id="pay-button" type="submit">Pay now</button>
+    </form>
+    <p id="message" role="status" aria-live="polite"></p>
+  </main>
+</body>
+</html>

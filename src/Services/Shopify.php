@@ -1,0 +1,186 @@
+<?php
+
+declare(strict_types=1);
+
+// All Shopify Admin API calls live in this file, so moving into a Shopify app later only touches here.
+
+namespace App\Services;
+
+use App\Config;
+
+final class ShopifyError extends \RuntimeException
+{
+}
+
+final class Shopify
+{
+    /** Accepts a numeric variant id or a full gid://shopify/ProductVariant/... id. */
+    public static function toVariantGid(string $variantId): string
+    {
+        return str_starts_with($variantId, 'gid://') ? $variantId : "gid://shopify/ProductVariant/$variantId";
+    }
+
+    /**
+     * @return array{id: string, title: string, productTitle: string, price: string, availableForSale: bool}|null
+     *         price is in the shop currency, as a decimal string such as "499.00".
+     */
+    public static function getVariant(string $variantId): ?array
+    {
+        $data = self::graphql(
+            'query Variant($id: ID!) {
+              productVariant(id: $id) { id title price availableForSale product { title } }
+            }',
+            ['id' => self::toVariantGid($variantId)]
+        );
+
+        $v = $data['productVariant'] ?? null;
+        if (!$v) {
+            return null;
+        }
+        return [
+            'id' => $v['id'],
+            'title' => $v['title'],
+            'productTitle' => $v['product']['title'],
+            'price' => (string) $v['price'],
+            'availableForSale' => (bool) $v['availableForSale'],
+        ];
+    }
+
+    public static function findOrCreateCustomer(string $email, string $name, string $phone): string
+    {
+        $found = self::graphql(
+            'query FindCustomer($query: String!) {
+              customers(first: 1, query: $query) { nodes { id } }
+            }',
+            ['query' => 'email:"' . str_replace('"', '', $email) . '"']
+        );
+        $existing = $found['customers']['nodes'][0] ?? null;
+        if ($existing) {
+            return $existing['id'];
+        }
+
+        $created = self::graphql(
+            'mutation CreateCustomer($input: CustomerInput!) {
+              customerCreate(input: $input) { customer { id } userErrors { field message } }
+            }',
+            ['input' => ['email' => $email, 'phone' => $phone] + self::splitName($name)]
+        );
+        self::assertNoUserErrors('customerCreate', $created['customerCreate']['userErrors'] ?? []);
+        $customer = $created['customerCreate']['customer'] ?? null;
+        if (!$customer) {
+            throw new ShopifyError('customerCreate returned no customer');
+        }
+        return $customer['id'];
+    }
+
+    /**
+     * Creates an already-paid order for one subscription charge.
+     *
+     * @param array{customerId: string, email: string, name: string, phone: string, variantId: string,
+     *              shippingAddress: array, amountPaise: int, razorpayPaymentId: string, razorpaySubscriptionId: string} $input
+     * @return array{id: string, name: string}
+     */
+    public static function createPaidOrder(array $input): array
+    {
+        $person = self::splitName($input['name']);
+        $address = array_merge($input['shippingAddress'], $person, ['phone' => $input['phone']]);
+
+        $data = self::graphql(
+            'mutation CreateOrder($order: OrderCreateOrderInput!, $options: OrderCreateOptionsInput) {
+              orderCreate(order: $order, options: $options) {
+                order { id name }
+                userErrors { field message }
+              }
+            }',
+            [
+                'order' => [
+                    'customer' => ['toAssociate' => ['id' => $input['customerId']]],
+                    'email' => $input['email'],
+                    'phone' => $input['phone'],
+                    'lineItems' => [['variantId' => self::toVariantGid($input['variantId']), 'quantity' => 1]],
+                    'shippingAddress' => $address,
+                    'billingAddress' => $address,
+                    'financialStatus' => 'PAID',
+                    'transactions' => [[
+                        'kind' => 'SALE',
+                        'status' => 'SUCCESS',
+                        'gateway' => 'Razorpay',
+                        'amountSet' => ['shopMoney' => [
+                            'amount' => number_format($input['amountPaise'] / 100, 2, '.', ''),
+                            'currencyCode' => 'INR',
+                        ]],
+                    ]],
+                    'tags' => ['subscription', 'razorpay'],
+                    'note' => "Razorpay subscription {$input['razorpaySubscriptionId']}, payment {$input['razorpayPaymentId']}",
+                ],
+                'options' => ['inventoryBehaviour' => 'DECREMENT_OBEYING_POLICY', 'sendReceipt' => false],
+            ]
+        );
+
+        self::assertNoUserErrors('orderCreate', $data['orderCreate']['userErrors'] ?? []);
+        $order = $data['orderCreate']['order'] ?? null;
+        if (!$order) {
+            throw new ShopifyError('orderCreate returned no order');
+        }
+        return ['id' => $order['id'], 'name' => $order['name']];
+    }
+
+    private static function graphql(string $query, array $variables): array
+    {
+        $endpoint = sprintf(
+            'https://%s/admin/api/%s/graphql.json',
+            Config::str('SHOPIFY_STORE_DOMAIN'),
+            Config::str('SHOPIFY_API_VERSION')
+        );
+        $curl = curl_init($endpoint);
+        curl_setopt_array($curl, [
+            CURLOPT_POST => true,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HTTPHEADER => [
+                'Content-Type: application/json',
+                'X-Shopify-Access-Token: ' . Config::str('SHOPIFY_ADMIN_TOKEN'),
+            ],
+            CURLOPT_POSTFIELDS => json_encode(['query' => $query, 'variables' => $variables], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+            CURLOPT_CONNECTTIMEOUT => 10,
+            CURLOPT_TIMEOUT => 15,
+        ]);
+        $response = curl_exec($curl);
+        $status = (int) curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
+        $curlError = curl_error($curl);
+        curl_close($curl);
+
+        if ($response === false) {
+            throw new ShopifyError("Shopify request failed: $curlError");
+        }
+        if ($status < 200 || $status >= 300) {
+            throw new ShopifyError("Shopify API returned HTTP $status: $response");
+        }
+        $body = json_decode((string) $response, true);
+        if (!empty($body['errors'])) {
+            $messages = array_map(static fn ($e) => is_array($e) ? ($e['message'] ?? '') : (string) $e, (array) $body['errors']);
+            throw new ShopifyError('Shopify API error: ' . implode('; ', $messages));
+        }
+        if (!is_array($body['data'] ?? null)) {
+            throw new ShopifyError('Shopify API returned no data');
+        }
+        return $body['data'];
+    }
+
+    private static function assertNoUserErrors(string $action, array $errors): void
+    {
+        if ($errors) {
+            $details = array_map(
+                static fn (array $e) => !empty($e['field']) ? implode('.', $e['field']) . ': ' . $e['message'] : $e['message'],
+                $errors
+            );
+            throw new ShopifyError("$action failed: " . implode('; ', $details));
+        }
+    }
+
+    /** @return array{firstName: string, lastName: string} */
+    private static function splitName(string $name): array
+    {
+        $parts = preg_split('/\s+/', trim($name)) ?: [''];
+        return ['firstName' => $parts[0], 'lastName' => implode(' ', array_slice($parts, 1))];
+    }
+}

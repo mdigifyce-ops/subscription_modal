@@ -1,0 +1,3 @@
+# Safety net if the document root is set to the project folder instead of public/:
+# never serve .env, src/ or anything else from here.
+Require all denied
